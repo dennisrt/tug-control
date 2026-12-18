@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <title>Tug Control</title>
+  <style>
+    :root { --bg:#111418; --fg:#e8ecf1; --muted:#8a94a3; --accent:#3aa0ff; --danger:#e5484d; --ok:#30a46c; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+      font-family: system-ui, sans-serif; overscroll-behavior: none; }
+    body { display:flex; flex-direction:column; align-items:center; gap:16px; padding:16px; }
+    h1 { font-size:18px; margin:0; font-weight:600; }
+    #status { font-size:14px; color:var(--muted); }
+    #status.on { color:var(--ok); }
+    .row { display:flex; gap:12px; width:100%; max-width:420px; }
+    button { flex:1; padding:14px; font-size:16px; border:0; border-radius:10px;
+      background:#252b33; color:var(--fg); }
+    button.primary { background:var(--accent); color:#fff; }
+    button.stop { background:var(--danger); color:#fff; font-weight:700; }
+    #pad { position:relative; width:min(80vw, 300px); aspect-ratio:1; border-radius:50%;
+      background:radial-gradient(circle, #1b2027 0%, #151a20 100%);
+      border:2px solid #2c333d; touch-action:none; user-select:none; margin:8px 0; }
+    #pad::before, #pad::after { content:""; position:absolute; background:#2c333d; }
+    #pad::before { left:50%; top:8%; bottom:8%; width:1px; }
+    #pad::after  { top:50%; left:8%; right:8%; height:1px; }
+    #knob { position:absolute; width:28%; aspect-ratio:1; border-radius:50%;
+      background:var(--accent); left:36%; top:36%; box-shadow:0 4px 14px #0008;
+      pointer-events:none; }
+    #readout { font-family: ui-monospace, monospace; font-size:15px; }
+    label { font-size:14px; color:var(--muted); width:100%; max-width:420px; }
+    input[type=range] { width:100%; }
+    #msg { font-size:13px; color:var(--muted); max-width:420px; text-align:center; min-height:1.2em; }
+  </style>
+</head>
+<body>
+  <h1>Tug Control</h1>
+  <div id="status">Not connected</div>
+
+  <div class="row">
+    <button id="connect" class="primary">Connect</button>
+    <button id="disconnect">Disconnect</button>
+  </div>
+
+  <div id="pad"><div id="knob"></div></div>
+  <div id="readout">Throttle 0 &nbsp; Steer 0</div>
+  <div id="gps" style="font-family:ui-monospace,monospace;font-size:13px;color:#8a94a3;text-align:center">GPS: not connected</div>
+
+  <label>Max speed: <span id="maxv">50</span>%
+    <input id="max" type="range" min="10" max="100" value="50">
+  </label>
+
+  <div class="row"><button id="stop" class="stop">STOP</button></div>
+  <label><input type="checkbox" id="hold"> Bench test only: keep last command after release</label>
+  <div id="msg"></div>
+
+  <script>
+  const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+  const CHAR_UUID    = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+  const TEL_UUID     = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+  const SEND_MS = 100;
+  const $ = id => document.getElementById(id);
+  const pad = $("pad"), knob = $("knob");
+  let device = null, chr = null, busy = false;
+  let throttle = 0, steer = 0, maxScale = 0.5, dragging = false;
+
+  function setStatus(text, on) { $("status").textContent = text; $("status").className = on ? "on" : ""; }
+  function setMsg(t) { $("msg").textContent = t || ""; }
+
+  $("max").oninput = e => { maxScale = e.target.value / 100; $("maxv").textContent = e.target.value; };
+
+  function updateFromPointer(ev) {
+    const r = pad.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const radius = r.width / 2 * 0.72;
+    let dx = ev.clientX - cx, dy = ev.clientY - cy;
+    const d = Math.hypot(dx, dy);
+    if (d > radius) { dx *= radius / d; dy *= radius / d; }
+    moveKnob(dx, dy, r.width);
+    steer    = Math.round(dx / radius * 100 * maxScale);
+    throttle = Math.round(-dy / radius * 100 * maxScale);
+    showReadout();
+  }
+  function moveKnob(dx, dy, w) {
+    const k = knob.getBoundingClientRect().width;
+    knob.style.left = (w / 2 + dx - k / 2) + "px";
+    knob.style.top  = (w / 2 + dy - k / 2) + "px";
+  }
+  function recenter() {
+    dragging = false; throttle = 0; steer = 0;
+    knob.style.left = "36%"; knob.style.top = "36%";
+    showReadout();
+    send(true);
+  }
+  function showReadout() { $("readout").innerHTML = `Throttle ${throttle} &nbsp; Steer ${steer}`; }
+
+  pad.addEventListener("pointerdown", e => { dragging = true; pad.setPointerCapture(e.pointerId); updateFromPointer(e); });
+  pad.addEventListener("pointermove", e => { if (dragging) updateFromPointer(e); });
+  pad.addEventListener("pointerup", releasePad);
+  pad.addEventListener("pointercancel", releasePad);
+
+  function releasePad() {
+    if ($("hold").checked) { dragging = false; return; }
+    recenter();
+  }
+  $("hold").onchange = e => { if (!e.target.checked) recenter(); };
+  pad.addEventListener("contextmenu", e => e.preventDefault());
+
+  $("stop").onclick = recenter;
+
+  async function send(force) {
+    if (!chr || (busy && !force)) return;
+    busy = true;
+    try {
+      const data = new TextEncoder().encode(`${throttle},${steer}`);
+      if (chr.writeValueWithoutResponse) await chr.writeValueWithoutResponse(data);
+      else await chr.writeValue(data);
+    } catch (e) {
+      setMsg("Write failed: " + e.message);
+    } finally { busy = false; }
+  }
+  setInterval(() => { if (chr) send(false); }, SEND_MS);
+
+  $("connect").onclick = async () => {
+    if (!navigator.bluetooth) { setMsg("Web Bluetooth not available. Use Chrome on Android over HTTPS."); return; }
+    try {
+      setMsg("");
+      device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+      device.addEventListener("gattserverdisconnected", () => {
+        chr = null; setStatus("Disconnected", false); setMsg("Connection lost. Motors stop on the tug.");
+      });
+      setStatus("Connecting...", false);
+      const server = await device.gatt.connect();
+      const svc = await server.getPrimaryService(SERVICE_UUID);
+      chr = await svc.getCharacteristic(CHAR_UUID);
+      try {
+        const tel = await svc.getCharacteristic(TEL_UUID);
+        await tel.startNotifications();
+        tel.addEventListener("characteristicvaluechanged", e => {
+          const d = e.target.value;
+          if (d.byteLength < 14) return;
+          const lat = d.getInt32(0, true) / 1e6, lon = d.getInt32(4, true) / 1e6;
+          const sats = d.getUint8(8), fix = d.getUint8(9);
+          const spd = d.getUint16(10, true) / 10, crs = d.getUint16(12, true) / 10;
+          $("gps").textContent = fix
+            ? `GPS ${lat.toFixed(6)}, ${lon.toFixed(6)} | sats ${sats} | ${spd.toFixed(1)} km/h | ${crs.toFixed(0)} deg`
+            : `GPS: no fix yet (sats ${sats})`;
+        });
+      } catch (e) { $("gps").textContent = "GPS: not available from this sketch"; }
+      setStatus("Connected: " + (device.name || "tug"), true);
+      throttle = 0; steer = 0; showReadout();
+    } catch (e) {
+      chr = null; setStatus("Not connected", false); setMsg(e.message);
+    }
+  };
+
+  $("disconnect").onclick = async () => {
+    throttle = 0; steer = 0;
+    if (chr) { await send(true); }
+    if (device && device.gatt.connected) device.gatt.disconnect();
+  };
+
+  document.addEventListener("visibilitychange", () => { if (document.hidden) recenter(); });
+  window.addEventListener("blur", recenter);
+
+  async function keepAwake() {
+    try { if (navigator.wakeLock) await navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+  document.addEventListener("click", keepAwake, { once: true });
+  </script>
+</body>
+</html>
